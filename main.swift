@@ -293,6 +293,48 @@ func detailLines(_ b: BatteryReader, _ r: Reading) -> [String] {
 
 // MARK: - App
 
+/// One detail line of the menu, drawn as a plain label. AppKit dims a disabled menu item whatever
+/// color its title asks for, and an enabled item highlights on hover, so each line is a view.
+/// A view sits flush with the menu's edge, so the label takes a standard item's inset and row height.
+final class DetailRow: NSView {
+    /// Measured from a throwaway menu: padding around a one-letter title (assumed equal on both
+    /// sides) and the height one more item adds. On macOS 27 this gives 16 pt and 24 pt.
+    private static let metrics: (inset: CGFloat, height: CGFloat) = {
+        func size(_ count: Int) -> NSSize {
+            let m = NSMenu()
+            for _ in 0..<count { m.addItem(withTitle: "A", action: nil, keyEquivalent: "") }
+            return m.size
+        }
+        let one = size(1), two = size(2)
+        let text = ("A" as NSString).size(withAttributes: [.font: NSFont.menuFont(ofSize: 0)]).width
+        return (((one.width - text) / 2).rounded(), two.height - one.height)
+    }()
+
+    private let label = NSTextField(labelWithString: "")
+
+    init() {
+        let m = Self.metrics
+        super.init(frame: NSRect(x: 0, y: 0, width: 2 * m.inset, height: m.height))
+        label.font = NSFont.menuFont(ofSize: 0)
+        label.textColor = .labelColor
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show(_ text: String) {
+        guard text != label.stringValue else { return }
+        let m = Self.metrics
+        label.stringValue = text
+        label.sizeToFit()
+        // A label pads its text on both sides, so shift it left by that padding.
+        let textWidth = (text as NSString).size(withAttributes: [.font: label.font as Any]).width
+        let x = (m.inset - (label.frame.width - textWidth) / 2).rounded()
+        label.setFrameOrigin(NSPoint(x: x, y: ((m.height - label.frame.height) / 2).rounded()))
+        setFrameSize(NSSize(width: x + label.frame.width + m.inset, height: m.height))
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
@@ -304,12 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var shownSymbol = ""
     private var symbols: [String: NSImage] = [:]
     private var detailItems: [NSMenuItem] = []
-    // The detail items stay disabled so they don't highlight on hover. AppKit draws a disabled
-    // title in gray, and an explicit label color in the attributed title keeps it as dark as Quit.
-    private let detailAttributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.menuFont(ofSize: 0),
-        .foregroundColor: NSColor.labelColor,
-    ]
+    private var detailRows: [DetailRow] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -319,10 +356,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         for _ in 0..<16 {
-            let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-            item.isEnabled = false
+            let row = DetailRow()
+            let item = NSMenuItem()
+            item.view = row
             item.isHidden = true
             detailItems.append(item)
+            detailRows.append(row)
             menu.addItem(item)
         }
         menu.addItem(.separator())
@@ -351,9 +390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let lines = detailLines(battery, r)
             for (i, item) in detailItems.enumerated() {
                 item.isHidden = i >= lines.count
-                if i < lines.count, item.attributedTitle?.string != lines[i] {
-                    item.attributedTitle = NSAttributedString(string: lines[i], attributes: detailAttributes)
-                }
+                if i < lines.count { detailRows[i].show(lines[i]) }
             }
         }
     }
