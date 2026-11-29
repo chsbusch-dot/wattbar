@@ -12,7 +12,7 @@ Compiles `main.swift`, draws the icon from `icon.swift`, installs `/Applications
 
 ## Where the numbers come from
 
-Everything is read from the `AppleSmartBattery` entry in the IO registry (`ioreg -rn AppleSmartBattery`), the same data System Settings uses. Nothing is written and nothing leaves the Mac.
+Everything is read from the `AppleSmartBattery` entry in the IO registry (`ioreg -rn AppleSmartBattery`), the same data System Settings uses. Nothing is written to the battery or the charger, and nothing leaves the Mac. The one thing WattBar keeps is a preference recording whether this Mac's USB-C ports ask for 28 V (see below).
 
 | Shown | Key |
 | --- | --- |
@@ -21,8 +21,20 @@ Everything is read from the `AppleSmartBattery` entry in the IO registry (`ioreg
 | Adapter | `AdapterDetails.Watts`, `AdapterVoltage`, `Current`, `Description` |
 | Why not charging, charging slowly | `ChargerData.NotChargingReason`, `ChargerData.SlowChargingReason` |
 | Time to full, time to empty | `AvgTimeToFull`, `AvgTimeToEmpty` (65535 means still estimating) |
-| Charger check | rating parsed from `AdapterDetails.Name` vs negotiated `Watts`; the cause comes from the charger's offers in `AdapterDetails.UsbHvcMenu` (3 A at 20 V: a 3 A cable; nothing above 20 V on a charger rated over 100 W: the link never reached 28 V); maxed out when `SystemPowerIn` is within 5% of `Watts` |
+| Charger check | rating parsed from `AdapterDetails.Name` vs negotiated `Watts`; the cause comes from the charger's offers in `AdapterDetails.UsbHvcMenu` (3 A at 20 V: a 3 A cable) and, over 100 W, from the per-port USB PD records in `PortControllerInfo` (see below); maxed out when `SystemPowerIn` is within 5% of `Watts` |
 | Health | `BatteryData.NominalChargeCapacity` / `DesignCapacity` (matches System Settings), `CycleCount` |
+
+### Over 100 W: the Mac, the cable or the charger
+
+Above 100 W, USB-C needs 28 V (EPR). The charger, the cable and the Mac's port all have to support it. `PortControllerInfo` holds one record per port, with the raw USB PD objects:
+
+- **The charger:** the port whose fixed offers (`PortControllerPortPDO`) match `UsbHvcMenu` is the current charger. Bit 23 of its first offer says whether it supports 28 V.
+- **The Mac:** bit 22 of the Mac's request (`PortControllerActiveContractRdo`) says whether the Mac supports 28 V, whatever cable is plugged in. It only counts when the request went to a charger that offered 28 V and matches the offer it names.
+- **The cable:** its e-marker is checked only when the Mac asks for 28 V. If the charger offers 28 V and the Mac asks, but the link stays at 20 V, the cable is the likely cause.
+
+The port that is charging right now usually reads its request as 0, while a port keeps its last request after the charger is unplugged. So WattBar remembers the Mac's answer in its preferences (`MacRequestsEPR`, tied to the port controller firmware in `MacRequestsEPRFirmware`) and forgets it after a firmware update. Until it has seen an answer, it says the limit is the Mac's port or the cable. To clear it, run `defaults delete com.local.WattBar`.
+
+Seen on a 16" MacBook Pro (M1 Max, 2021) with Apple's 140 W adapter, 2026-11-29: the adapter offered 28 V, but the Mac's request had no EPR bit, so USB-C stayed at 20 V × 4.7 A = 94 W. MagSafe 3 gets the full 140 W.
 
 Apple does not document the `NotChargingReason` bits. Codes we have seen and confirmed are in `knownNotChargingReasons` in `main.swift`; any other code is shown raw so it can be added once its cause is known.
 
