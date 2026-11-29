@@ -82,19 +82,101 @@ func offers(_ adapter: [String: Any]) -> [Offer] {
     }
 }
 
+// MARK: - USB PD port records
+
+/// One entry of AppleSmartBattery.PortControllerInfo, one per port: raw USB PD objects.
+/// PDOs are the offers of the charger last seen on the port, the RDO is the Mac's request.
+/// The port that is charging right now often reads RDO 0; a port keeps its last request
+/// after the charger is unplugged.
+struct PortRecord {
+    let pdos: [UInt32]
+    let rdo: UInt32
+    let firmware: Int64
+}
+
+func portRecords(_ b: BatteryReader) -> [PortRecord] {
+    func raw(_ any: Any?) -> UInt32 { UInt32(truncatingIfNeeded: (any as? NSNumber)?.int64Value ?? 0) }
+    return (b.value("PortControllerInfo") as? [[String: Any]] ?? []).map { e in
+        let pdos = (e["PortControllerPortPDO"] as? [Any] ?? []).map(raw)
+        return PortRecord(pdos: Array(pdos.prefix { $0 != 0 }), rdo: raw(e["PortControllerActiveContractRdo"]),
+                          firmware: Int64(number(e["PortControllerFwVersion"])))
+    }
+}
+
+/// Fixed-supply source PDO: bits 31..30 are 0, voltage in 50 mV units at 19..10, current in 10 mA at 9..0.
+func isFixed(_ pdo: UInt32) -> Bool { pdo >> 30 == 0 }
+func offer(_ pdo: UInt32) -> Offer { Offer(volts: Double((pdo >> 10) & 0x3FF) * 0.05, amps: Double(pdo & 0x3FF) * 0.01) }
+/// Bit 23 of the first PDO: the charger supports EPR (28 V and up).
+func offersEPR(_ pdos: [UInt32]) -> Bool { pdos.first.map { isFixed($0) && $0 & (1 << 23) != 0 } ?? false }
+
+/// True when a port's fixed offers are the ones the current adapter reports.
+func sameOffers(_ pdos: [UInt32], _ menu: [Offer]) -> Bool {
+    let fixed = pdos.filter(isFixed).map(offer)
+    return !menu.isEmpty && fixed.count == menu.count
+        && zip(fixed, menu).allSatisfy { abs($0.volts - $1.volts) < 0.03 && abs($0.amps - $1.amps) < 0.006 }
+}
+
+/// Whether the current charger offers EPR, from a port that recorded its offers. nil if none did.
+func chargerOffersEPR(_ ports: [PortRecord], _ menu: [Offer]) -> Bool? {
+    ports.first { sameOffers($0.pdos, menu) }.map { offersEPR($0.pdos) }
+}
+
+/// The Mac's answer in one recorded request: RDO bit 22 says whether the Mac (the sink) supports
+/// EPR, whatever the cable. Read only from a request to a charger that offered EPR, and only when
+/// the request fits the offer it names (position at 31..28, operating current at 19..10).
+func macAsksEPR(_ p: PortRecord) -> Bool? {
+    let pos = Int(p.rdo >> 28)
+    guard p.rdo != 0, offersEPR(p.pdos), pos >= 1, pos <= p.pdos.count, isFixed(p.pdos[pos - 1]),
+          (p.rdo >> 10) & 0x3FF <= p.pdos[pos - 1] & 0x3FF else { return nil }
+    return p.rdo & (1 << 22) != 0
+}
+
+/// Whether this Mac's USB-C ports ask for EPR. Live when a port holds a request to an EPR charger,
+/// otherwise the last answer seen, kept per port-controller firmware (an update can change it).
+/// nil until one has been seen.
+func macRequestsEPR(_ ports: [PortRecord], _ store: UserDefaults = .standard) -> Bool? {
+    let answerKey = "MacRequestsEPR", firmwareKey = "MacRequestsEPRFirmware"
+    if let p = ports.first(where: { macAsksEPR($0) != nil }), let live = macAsksEPR(p) {
+        if store.object(forKey: answerKey) as? Bool != live || (store.object(forKey: firmwareKey) as? NSNumber)?.int64Value != p.firmware {
+            store.set(live, forKey: answerKey)
+            store.set(p.firmware, forKey: firmwareKey)
+        }
+        return live
+    }
+    guard let firmware = (store.object(forKey: firmwareKey) as? NSNumber)?.int64Value,
+          ports.contains(where: { $0.firmware == firmware }) else { return nil }
+    return store.object(forKey: answerKey) as? Bool
+}
+
 /// Why a charger runs below the rating in its name, read from what it offered the Mac.
 /// USB PD rules: a source offers more than 3 A only over a 5 A e-marked cable, and anything
 /// above 100 W needs 28 V or more (EPR), which needs EPR on the charger, the cable and the port.
-func shortfall(rated: Double, negotiatedW: Double, offers: [Offer]) -> [String] {
+/// chargerEPR and macEPR are nil when no port record says.
+func shortfall(rated: Double, negotiatedW: Double, offers: [Offer], chargerEPR: Bool?, macEPR: Bool?) -> [String] {
     let head = String(format: "⚠︎ Getting %.0f of its %.0f W", negotiatedW, rated)
     guard let top = offers.max(by: { $0.volts < $1.volts }), top.volts <= 20.5 else { return [head] }
     if top.amps <= 3.0 && rated > 70 {
         return [head + ": the cable carries only 3 A", "    Use a 5 A (100 W or 240 W) USB-C cable"]
     }
-    if rated > 100 {
+    guard rated > 100 else { return [head] }
+    switch (chargerEPR, macEPR) {
+    case (false?, _):
+        return [head + ": the charger offers no 28 V", "    Over 100 W needs a charger that offers 28 V (EPR)"]
+    case (true?, false?):
+        return [head + ": limited by this Mac's USB-C port",
+                "    The charger offers 28 V, but the Mac never asks for it",
+                String(format: "    The cable is not the limit. For %.0f W, use MagSafe", rated)]
+    case (true?, true?):
+        return [head + ": likely the cable",
+                "    The Mac asks for 28 V, but the link never got it",
+                "    Use a USB-C cable rated 240 W"]
+    case (true?, nil):
+        return [head + ": this link stops at 20 V",
+                "    The charger offers 28 V. This Mac's port or the cable didn't take it",
+                "    MagSafe avoids both"]
+    default:
         return [head + ": this link stops at 20 V", "    Over 100 W needs 28 V: use the MagSafe cable"]
     }
-    return [head]
 }
 
 /// The menu's detail lines. Only built while the menu is open (or for --dump).
@@ -155,8 +237,12 @@ func detailLines(_ b: BatteryReader, _ r: Reading) -> [String] {
         if inW > 0 {
             lines.append(String(format: "Drawing %.1f W at %.1f V", inW, number(telemetry["SystemVoltageIn"]) / 1000))
         }
+        let menu = offers(adapter)
+        let ports = portRecords(b)
+        let macEPR = macRequestsEPR(ports)      // runs every time, so a seen answer is remembered
         if let rated = ratedWatts(name), negotiatedW > 0, rated > negotiatedW + 2 {
-            lines += shortfall(rated: rated, negotiatedW: negotiatedW, offers: offers(adapter))
+            lines += shortfall(rated: rated, negotiatedW: negotiatedW, offers: menu,
+                               chargerEPR: chargerOffersEPR(ports, menu), macEPR: macEPR)
         }
         if negotiatedW > 0 && inW >= 0.95 * negotiatedW {
             lines.append(String(format: "⚠︎ Charger maxed out (%.0f of %.0f W)", inW, negotiatedW))
@@ -195,7 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
         menu.delegate = self
-        for _ in 0..<14 {
+        for _ in 0..<16 {
             let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
             item.isEnabled = false
             item.isHidden = true
