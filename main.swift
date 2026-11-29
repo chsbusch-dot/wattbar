@@ -86,20 +86,49 @@ func offers(_ adapter: [String: Any]) -> [Offer] {
 
 /// One entry of AppleSmartBattery.PortControllerInfo, one per port: raw USB PD objects.
 /// PDOs are the offers of the charger last seen on the port, the RDO is the Mac's request.
-/// The port that is charging right now often reads RDO 0; a port keeps its last request
-/// after the charger is unplugged.
+/// A USB-C port that is charging right now often reads RDO 0; a port can keep its last request
+/// after the charger is unplugged. MagSafe reports its live request.
 struct PortRecord {
     let pdos: [UInt32]
     let rdo: UInt32
     let firmware: Int64
+    let usbC: Bool          // known to be a USB-C port, not MagSafe
 }
 
-func portRecords(_ b: BatteryReader) -> [PortRecord] {
+/// The type of each port, in PortControllerInfo order: 2 is USB-C, 17 is MagSafe 3.
+/// The records follow the HPM bus devices in unit order (hpm0, hpm1, hpm2 are USB-C and hpm5 is
+/// MagSafe on a 2021 MacBook Pro, matched by their plug counts), each with a port node below it
+/// that carries PortType. Ports don't change while the app runs, so this is read once.
+enum PortTypes {
+    static let usbC = 2
+    static let inOrder: [Int] = {
+        var found: [(unit: Int, type: Int)] = []
+        var it: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleHPMBusDevice"), &it) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(it) }
+        while case let dev = IOIteratorNext(it), dev != 0 {
+            defer { IOObjectRelease(dev) }
+            var name = [CChar](repeating: 0, count: 128)
+            guard IORegistryEntryGetName(dev, &name) == KERN_SUCCESS else { continue }
+            let s = String(cString: name)
+            guard s.hasPrefix("hpm"), let unit = Int(s.dropFirst(3)),
+                  let type = IORegistryEntrySearchCFProperty(dev, kIOServicePlane, "PortType" as CFString, kCFAllocatorDefault,
+                                                             IOOptionBits(kIORegistryIterateRecursively)) as? NSNumber else { continue }
+            found.append((unit, type.intValue))
+        }
+        return found.sorted { $0.unit < $1.unit }.map(\.type)
+    }()
+}
+
+/// types: port types in record order. A record counts as USB-C only when every record has a type.
+func portRecords(_ b: BatteryReader, types: [Int] = PortTypes.inOrder) -> [PortRecord] {
     func raw(_ any: Any?) -> UInt32 { UInt32(truncatingIfNeeded: (any as? NSNumber)?.int64Value ?? 0) }
-    return (b.value("PortControllerInfo") as? [[String: Any]] ?? []).map { e in
+    let entries = b.value("PortControllerInfo") as? [[String: Any]] ?? []
+    let typed = types.count == entries.count
+    return entries.enumerated().map { i, e in
         let pdos = (e["PortControllerPortPDO"] as? [Any] ?? []).map(raw)
         return PortRecord(pdos: Array(pdos.prefix { $0 != 0 }), rdo: raw(e["PortControllerActiveContractRdo"]),
-                          firmware: Int64(number(e["PortControllerFwVersion"])))
+                          firmware: Int64(number(e["PortControllerFwVersion"])), usbC: typed && types[i] == PortTypes.usbC)
     }
 }
 
@@ -131,11 +160,13 @@ func macAsksEPR(_ p: PortRecord) -> Bool? {
     return p.rdo & (1 << 22) != 0
 }
 
-/// Whether this Mac's USB-C ports ask for EPR. Live when a port holds a request to an EPR charger,
-/// otherwise the last answer seen, kept per port-controller firmware (an update can change it).
-/// nil until one has been seen.
-func macRequestsEPR(_ ports: [PortRecord], _ store: UserDefaults = .standard) -> Bool? {
-    let answerKey = "MacRequestsEPR", firmwareKey = "MacRequestsEPRFirmware"
+/// Whether this Mac's USB-C ports ask for EPR. Live when a USB-C port holds a request to an EPR
+/// charger, otherwise the last answer seen, kept per port-controller firmware (an update can change it).
+/// nil until one has been seen. MagSafe never counts: on a 2021 MacBook Pro its request carries
+/// bit 22 and the USB-C ports' requests don't, on the same firmware.
+func usbCRequestsEPR(_ ports: [PortRecord], _ store: UserDefaults = .standard) -> Bool? {
+    let answerKey = "USBCRequestsEPR", firmwareKey = "USBCRequestsEPRFirmware"
+    let ports = ports.filter(\.usbC)
     if let p = ports.first(where: { macAsksEPR($0) != nil }), let live = macAsksEPR(p) {
         if store.object(forKey: answerKey) as? Bool != live || (store.object(forKey: firmwareKey) as? NSNumber)?.int64Value != p.firmware {
             store.set(live, forKey: answerKey)
@@ -239,7 +270,7 @@ func detailLines(_ b: BatteryReader, _ r: Reading) -> [String] {
         }
         let menu = offers(adapter)
         let ports = portRecords(b)
-        let macEPR = macRequestsEPR(ports)      // runs every time, so a seen answer is remembered
+        let macEPR = usbCRequestsEPR(ports)     // runs every time, so a seen answer is remembered
         if let rated = ratedWatts(name), negotiatedW > 0, rated > negotiatedW + 2 {
             lines += shortfall(rated: rated, negotiatedW: negotiatedW, offers: menu,
                                chargerEPR: chargerOffersEPR(ports, menu), macEPR: macEPR)

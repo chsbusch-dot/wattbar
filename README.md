@@ -29,12 +29,17 @@ Everything is read from the `AppleSmartBattery` entry in the IO registry (`ioreg
 Above 100 W, USB-C needs 28 V (EPR). The charger, the cable and the Mac's port all have to support it. `PortControllerInfo` holds one record per port, with the raw USB PD objects:
 
 - **The charger:** the port whose fixed offers (`PortControllerPortPDO`) match `UsbHvcMenu` is the current charger. Bit 23 of its first offer says whether it supports 28 V.
-- **The Mac:** bit 22 of the Mac's request (`PortControllerActiveContractRdo`) says whether the Mac supports 28 V, whatever cable is plugged in. It only counts when the request went to a charger that offered 28 V and matches the offer it names.
+- **The Mac:** bit 22 of the Mac's request (`PortControllerActiveContractRdo`) on a USB-C port says whether the Mac's USB-C ports support 28 V, whatever cable is plugged in. It only counts when the request went to a charger that offered 28 V and matches the offer it names. MagSafe requests never count: on a 2021 MacBook Pro, MagSafe's request carries the EPR bit while the USB-C ports' requests don't.
 - **The cable:** its e-marker is checked only when the Mac asks for 28 V. If the charger offers 28 V and the Mac asks, but the link stays at 20 V, the cable is the likely cause.
 
-The port that is charging right now usually reads its request as 0, while a port keeps its last request after the charger is unplugged. So WattBar remembers the Mac's answer in its preferences (`MacRequestsEPR`, tied to the port controller firmware in `MacRequestsEPRFirmware`) and forgets it after a firmware update. Until it has seen an answer, it says the limit is the Mac's port or the cable. To clear it, run `defaults delete com.local.WattBar`.
+Which record is which port comes from the HPM bus devices (`hpm0`, `hpm1`, ... in unit order), each with a port node below it that carries `PortType` (2 is USB-C, 17 is MagSafe 3). If the number of typed ports doesn't match the number of records, no record counts as USB-C and WattBar says the limit is the Mac's port or the cable.
 
-Seen on a 16" MacBook Pro (M1 Max, 2021) with Apple's 140 W adapter, 2026-11-29: the adapter offered 28 V, but the Mac's request had no EPR bit, so USB-C stayed at 20 V × 4.7 A = 94 W. MagSafe 3 gets the full 140 W.
+A USB-C port that is charging right now often reads its request as 0, and a port can keep its last request after the charger is unplugged. So WattBar remembers the answer for the USB-C ports in its preferences (`USBCRequestsEPR`, tied to the port controller firmware in `USBCRequestsEPRFirmware`) and forgets it after a firmware update. Until it has seen an answer, it says the limit is the Mac's port or the cable. To clear it, run `defaults delete com.local.WattBar`. Version 1.4 used `MacRequestsEPR` and could learn it from MagSafe; 1.5 ignores that key.
+
+Seen on a 16" MacBook Pro (M1 Max, 2021) with Apple's 140 W adapter, 2026-11-29, all four ports on port controller firmware 2191360:
+
+- USB-C: the adapter offered 28 V, but the Mac's request (`0x478385D6`) had no EPR bit, so USB-C stayed at 20 V × 4.7 A = 94 W.
+- MagSafe 3: the request (`0x41C755D5`) has the EPR bit, and the link runs at 28 V × 4.99 A = 140 W. The request names offer 4 (20 V) even at 28 V, so MagSafe's records don't follow the USB-C pattern.
 
 Apple does not document the `NotChargingReason` bits. Codes we have seen and confirmed are in `knownNotChargingReasons` in `main.swift`; any other code is shown raw so it can be added once its cause is known.
 
