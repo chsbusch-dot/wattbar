@@ -21,7 +21,7 @@ Everything is read from the `AppleSmartBattery` entry in the IO registry (`ioreg
 | Adapter | `AdapterDetails.Watts`, `AdapterVoltage`, `Current`, `Description` |
 | Why not charging, charging slowly | `ChargerData.NotChargingReason`, `ChargerData.SlowChargingReason` |
 | Time to full, time to empty | `AvgTimeToFull`, `AvgTimeToEmpty` (65535 means still estimating) |
-| Charger check | rating parsed from `AdapterDetails.Name` vs negotiated `Watts`; maxed out when `SystemPowerIn` is within 5% of `Watts` |
+| Charger check | rating parsed from `AdapterDetails.Name` vs negotiated `Watts`; the cause comes from the charger's offers in `AdapterDetails.UsbHvcMenu` (3 A at 20 V: a 3 A cable; nothing above 20 V on a charger rated over 100 W: the link never reached 28 V); maxed out when `SystemPowerIn` is within 5% of `Watts` |
 | Health | `BatteryData.NominalChargeCapacity` / `DesignCapacity` (matches System Settings), `CycleCount` |
 
 Apple does not document the `NotChargingReason` bits. Codes we have seen and confirmed are in `knownNotChargingReasons` in `main.swift`; any other code is shown raw so it can be added once its cause is known.
