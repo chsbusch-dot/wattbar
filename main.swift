@@ -304,6 +304,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var shownSymbol = ""
     private var symbols: [String: NSImage] = [:]
     private var detailItems: [NSMenuItem] = []
+    // The detail items stay disabled so they don't highlight on hover. AppKit draws a disabled
+    // title in gray, and an explicit label color in the attributed title keeps it as dark as Quit.
+    private let detailAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.menuFont(ofSize: 0),
+        .foregroundColor: NSColor.labelColor,
+    ]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -345,7 +351,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let lines = detailLines(battery, r)
             for (i, item) in detailItems.enumerated() {
                 item.isHidden = i >= lines.count
-                if i < lines.count { item.title = lines[i] }
+                if i < lines.count, item.attributedTitle?.string != lines[i] {
+                    item.attributedTitle = NSAttributedString(string: lines[i], attributes: detailAttributes)
+                }
             }
         }
     }
