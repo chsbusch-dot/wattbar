@@ -2,6 +2,8 @@
 
 A tiny macOS menu bar app that shows the power going into (or out of) the battery: watts and amps, refreshed every 2 seconds. Click it for the details.
 
+<img src="docs/menu.png" width="471" alt="WattBar's menu on a MacBook Pro: a 140 W adapter limited to 94 W by the Mac's USB-C port">
+
 ## Install
 
 Open Terminal, paste this command and press Return:
@@ -76,3 +78,7 @@ Print what the menu would show, without the UI:
 ```bash
 /Applications/WattBar.app/Contents/MacOS/WattBar --dump
 ```
+
+## License
+
+MIT, free to use, change and share. See [LICENSE](LICENSE).
