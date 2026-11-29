@@ -70,6 +70,33 @@ func ratedWatts(_ name: String) -> Double? {
     return Double(digits)
 }
 
+/// One USB PD power offer from the charger (an entry of AdapterDetails.UsbHvcMenu).
+struct Offer {
+    let volts: Double
+    let amps: Double
+}
+
+func offers(_ adapter: [String: Any]) -> [Offer] {
+    (adapter["UsbHvcMenu"] as? [[String: Any]] ?? []).map {
+        Offer(volts: number($0["MaxVoltage"]) / 1000, amps: number($0["MaxCurrent"]) / 1000)
+    }
+}
+
+/// Why a charger runs below the rating in its name, read from what it offered the Mac.
+/// USB PD rules: a source offers more than 3 A only over a 5 A e-marked cable, and anything
+/// above 100 W needs 28 V or more (EPR), which needs EPR on the charger, the cable and the port.
+func shortfall(rated: Double, negotiatedW: Double, offers: [Offer]) -> [String] {
+    let head = String(format: "⚠︎ Getting %.0f of its %.0f W", negotiatedW, rated)
+    guard let top = offers.max(by: { $0.volts < $1.volts }), top.volts <= 20.5 else { return [head] }
+    if top.amps <= 3.0 && rated > 70 {
+        return [head + ": the cable carries only 3 A", "    Use a 5 A (100 W or 240 W) USB-C cable"]
+    }
+    if rated > 100 {
+        return [head + ": this link stops at 20 V", "    Over 100 W needs 28 V: use the MagSafe cable"]
+    }
+    return [head]
+}
+
 /// The menu's detail lines. Only built while the menu is open (or for --dump).
 func detailLines(_ b: BatteryReader, _ r: Reading) -> [String] {
     var lines: [String] = []
@@ -129,7 +156,7 @@ func detailLines(_ b: BatteryReader, _ r: Reading) -> [String] {
             lines.append(String(format: "Drawing %.1f W at %.1f V", inW, number(telemetry["SystemVoltageIn"]) / 1000))
         }
         if let rated = ratedWatts(name), negotiatedW > 0, rated > negotiatedW + 2 {
-            lines.append(String(format: "⚠︎ Below its %.0f W rating: the cable or port limits it", rated))
+            lines += shortfall(rated: rated, negotiatedW: negotiatedW, offers: offers(adapter))
         }
         if negotiatedW > 0 && inW >= 0.95 * negotiatedW {
             lines.append(String(format: "⚠︎ Charger maxed out (%.0f of %.0f W)", inW, negotiatedW))
@@ -168,7 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let menu = NSMenu()
         menu.delegate = self
-        for _ in 0..<12 {
+        for _ in 0..<14 {
             let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
             item.isEnabled = false
             item.isHidden = true
